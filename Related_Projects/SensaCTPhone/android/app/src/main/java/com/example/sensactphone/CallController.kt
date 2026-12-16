@@ -51,6 +51,18 @@ object CallController {
     fun add(call: Call) {
         if (callbacks.containsKey(call)) return
 
+        var outgoingSpeakerHandled = false
+        fun routeOutgoingCallToSpeaker() {
+            if (outgoingSpeakerHandled || !callbacks.containsKey(call) ||
+                call.state != Call.STATE_ACTIVE ||
+                call.details.callDirection != Call.Details.DIRECTION_OUTGOING
+            ) return
+
+            val owner = service ?: return
+            outgoingSpeakerHandled = true
+            if (!owner.speakerConfirmed) requestSpeaker(call)
+        }
+
         val callback = object : Call.Callback() {
             override fun onStateChanged(call: Call, state: Int) {
                 if (state == Call.STATE_ACTIVE) {
@@ -63,6 +75,7 @@ object CallController {
                         service?.resetSpeakerConfirmation()
                         requestSpeaker(call)
                     }
+                    routeOutgoingCallToSpeaker()
                 }
 
                 if (state == Call.STATE_DISCONNECTED) {
@@ -74,12 +87,14 @@ object CallController {
             }
 
             override fun onDetailsChanged(call: Call, details: Call.Details) {
+                routeOutgoingCallToSpeaker()
                 refresh()
             }
         }
 
         callbacks[call] = callback
         call.registerCallback(callback, AppState.main)
+        routeOutgoingCallToSpeaker()
         refresh()
     }
 

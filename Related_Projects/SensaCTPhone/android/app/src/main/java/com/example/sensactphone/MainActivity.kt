@@ -790,8 +790,11 @@ class MainActivity : Activity() {
         }
 
         try {
+            val extras = Bundle().apply {
+                putBoolean(TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE, true)
+            }
             getSystemService(TelecomManager::class.java)
-                .placeCall(Uri.fromParts("tel", number, null), Bundle())
+                .placeCall(Uri.fromParts("tel", number, null), extras)
         } catch (e: RuntimeException) {
             message("Call could not start: ${e.javaClass.simpleName}")
         }
