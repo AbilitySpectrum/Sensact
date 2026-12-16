@@ -79,6 +79,7 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         AppState.watch(watcher)
+        resumeSavedConnection()
     }
 
     override fun onStop() {
@@ -96,6 +97,19 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (::pages.isInitialized) refresh()
+    }
+
+    private fun resumeSavedConnection() {
+        if (AppState.selectedC5Address == null || !BleButtonService.canConnect(this)) return
+        startC5Service(Intent(this, BleButtonService::class.java))
+    }
+
+    private fun startC5Service(intent: Intent) {
+        try {
+            startForegroundService(intent)
+        } catch (e: RuntimeException) {
+            message("Could not start the C5 connection: ${e.javaClass.simpleName}")
+        }
     }
 
     private fun handleDialIntent(intent: Intent?) {
@@ -170,14 +184,14 @@ class MainActivity : Activity() {
         Ui.button(connection, "Scan for SensaCT C5", Ui.teal) { startScan() }
         Ui.button(connection, "Disconnect C5") {
             stopScan()
+            AppState.disconnectC5()
             stopService(Intent(this, BleButtonService::class.java))
-            AppState.arm(false)
         }
 
         deviceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         connection.addView(deviceList)
         showDevices()
-        Ui.notice(connection, "After connecting, wait until the app reports notifications ON. Live call control is enabled separately on the Home screen.")
+        Ui.notice(connection, "Select the C5 once. SensaCT reconnects to that C5 automatically when it is in range and powered on.")
 
         val phone = Ui.card(pages)
         Ui.text(phone, "Phone permissions and setup", 22f, true)
@@ -205,7 +219,7 @@ class MainActivity : Activity() {
             }
         }
 
-        Ui.notice(phone, "Remote control remains OFF at app-process startup and after a BLE disconnect. Reconnect and turn call control ON again after a link loss.")
+        Ui.notice(phone, "Call control resumes when the selected C5 is ready and SensaCT is the default Phone app. Turn OFF pauses call control. Disconnect C5 stops automatic reconnect.")
 
         val safety = Ui.card(pages)
         Ui.text(safety, "Support information", 20f, true)
@@ -232,13 +246,17 @@ class MainActivity : Activity() {
         }
 
         remoteStateText?.apply {
-            text = if (AppState.remoteEnabled) "Call control ON" else "Call control OFF"
+            text = when {
+                AppState.remoteEnabled -> "Call control ON"
+                AppState.controlRequested -> "Call control paused"
+                else -> "Call control OFF"
+            }
             setTextColor(if (AppState.remoteEnabled) Ui.teal else Ui.amber)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
 
         armButton?.let { button ->
-            if (AppState.remoteEnabled) {
+            if (AppState.controlRequested) {
                 button.text = "Turn OFF call control"
                 button.contentDescription = "Turn off SensaCT call control"
                 Ui.setButtonColor(button, Ui.red)
@@ -256,10 +274,7 @@ class MainActivity : Activity() {
         logText?.text = AppState.logText()
     }
 
-    private fun isDefaultDialer(): Boolean {
-        val role = getSystemService(RoleManager::class.java) ?: return false
-        return role.isRoleAvailable(RoleManager.ROLE_DIALER) && role.isRoleHeld(RoleManager.ROLE_DIALER)
-    }
+    private fun isDefaultDialer(): Boolean = AppState.isDefaultDialer()
 
     private fun requestRole() {
         val role = getSystemService(RoleManager::class.java)
@@ -279,7 +294,7 @@ class MainActivity : Activity() {
     }
 
     private fun toggleArm() {
-        if (AppState.remoteEnabled) {
+        if (AppState.controlRequested) {
             AppState.arm(false)
             return
         }
@@ -414,12 +429,12 @@ class MainActivity : Activity() {
             val name = result.scanRecord?.deviceName ?: "SensaCT-compatible service"
             Ui.button(list, "$name\n$address") {
                 AlertDialog.Builder(this)
-                    .setTitle("Connect this SensaCT C5?")
-                    .setMessage("$name\n$address\n\nConfirm this is the C5 installed in the SensaCT device.")
+                    .setTitle("Connect and enable call control?")
+                    .setMessage("$name\n$address\n\nConfirm this is your SensaCT C5. The app will reconnect to it and resume call control when the Bluetooth link is ready and SensaCT is the default Phone app.")
                     .setNegativeButton("Cancel", null)
-                    .setPositiveButton("Connect") { _, _ ->
+                    .setPositiveButton("Connect and enable") { _, _ ->
                         stopScan()
-                        startForegroundService(
+                        startC5Service(
                             Intent(this, BleButtonService::class.java)
                                 .putExtra(BleButtonService.ADDRESS, address)
                         )
