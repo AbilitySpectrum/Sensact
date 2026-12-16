@@ -8,6 +8,7 @@ import android.app.AlertDialog
 import android.app.role.RoleManager
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.*
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.LocationManager
@@ -15,6 +16,7 @@ import android.net.Uri
 import android.os.*
 import android.provider.Settings
 import android.telecom.TelecomManager
+import android.telephony.PhoneNumberUtils
 import android.text.InputType
 import android.view.View
 import android.widget.*
@@ -33,10 +35,14 @@ class MainActivity : Activity() {
     private var callText: TextView? = null
     private var routeText: TextView? = null
     private var roleText: TextView? = null
+    private var defaultPhoneButton: Button? = null
     private var remoteStateText: TextView? = null
     private var armButton: Button? = null
     private var logText: TextView? = null
     private var deviceList: LinearLayout? = null
+    private var dialDialog: Dialog? = null
+    private var dialEntry: EditText? = null
+    private var contactsDialog: ContactsDialog? = null
     private val navButtons = linkedMapOf<String, Button>()
 
     private var scanning = false
@@ -53,14 +59,15 @@ class MainActivity : Activity() {
         tab = savedInstanceState?.getString("tab") ?: "Home"
 
         val root = Ui.root(this)
+        val scroll = root.parent as ScrollView
         Ui.text(root, "SensaCT Phone", 30f, true)
-        Ui.notice(root, "Accessible phone control")
 
         val tabs = Ui.row(root)
         listOf("Home", "Setup", "Log").forEach { label ->
             navButtons[label] = Ui.smallButton(tabs, label) {
                 tab = label
                 buildPage()
+                scroll.scrollTo(0, 0)
             }
         }
 
@@ -68,11 +75,21 @@ class MainActivity : Activity() {
         root.addView(pages)
 
         buildPage()
-        handleDialIntent(intent)
+        if (savedInstanceState == null) {
+            handleDialIntent(intent)
+        } else if (savedInstanceState.getBoolean("contactsOpen") && hasContactsPermission()) {
+            showContacts()
+        } else {
+            savedInstanceState.getString("dialNumber")?.let { showDialPad(it) }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("tab", tab)
+        outState.putBoolean("contactsOpen", contactsDialog?.isShowing == true)
+        if (dialDialog?.isShowing == true) {
+            outState.putString("dialNumber", dialEntry?.text?.toString())
+        }
         super.onSaveInstanceState(outState)
     }
 
@@ -86,6 +103,12 @@ class MainActivity : Activity() {
         AppState.unwatch(watcher)
         stopScan()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        dialDialog?.dismiss()
+        contactsDialog?.dismiss()
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -126,6 +149,7 @@ class MainActivity : Activity() {
         callText = null
         routeText = null
         roleText = null
+        defaultPhoneButton = null
         remoteStateText = null
         armButton = null
         logText = null
@@ -146,8 +170,22 @@ class MainActivity : Activity() {
         refresh()
     }
 
-    /** Main patient-facing page: simple status, one large control, and large fallbacks. */
     private fun buildHome() {
+        val phone = Ui.card(pages)
+        Ui.patientButton(phone, "Dial a number", Ui.teal) {
+            showDialPad("")
+        }
+        Ui.patientButton(phone, "Contacts", Ui.navy) {
+            if (hasContactsPermission()) {
+                showContacts()
+            } else {
+                requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), OPEN_CONTACTS_PERMISSION)
+            }
+        }
+        defaultPhoneButton = Ui.button(phone, "Set SensaCT as default Phone") {
+            requestRole()
+        }
+
         val status = Ui.card(pages)
         Ui.text(status, "SensaCT status", 22f, true)
         remoteStateText = Ui.centeredText(status, "", 30f, true)
@@ -163,9 +201,6 @@ class MainActivity : Activity() {
         Ui.text(controls, "Phone controls", 22f, true)
         Ui.patientButton(controls, "Open current call screen", Ui.navy) {
             startActivity(Intent(this, CallActivity::class.java))
-        }
-        Ui.patientButton(controls, "Dial a number", Ui.navy) {
-            showDialPad("")
         }
 
         val help = Ui.card(pages)
@@ -196,7 +231,7 @@ class MainActivity : Activity() {
         val phone = Ui.card(pages)
         Ui.text(phone, "Phone permissions and setup", 22f, true)
         roleText = Ui.text(phone, "", 17f, true)
-        Ui.button(phone, "Request default Phone role") { requestRole() }
+        defaultPhoneButton = Ui.button(phone, "Set SensaCT as default Phone") { requestRole() }
         Ui.button(phone, "Allow notifications") { requestNotifications() }
         Ui.button(phone, "Allow contacts / caller names") { requestContacts() }
         Ui.button(phone, "Default-app settings / restore Phone") {
@@ -239,11 +274,13 @@ class MainActivity : Activity() {
         eventText?.text = "${AppState.lastEvent}\n${AppState.receivedCount} fresh events received"
         callText?.text = AppState.callStatus
         routeText?.text = AppState.routeStatus
-        roleText?.text = if (isDefaultDialer()) {
-            "Default Phone role: granted"
+        val isDefaultPhone = isDefaultDialer()
+        roleText?.text = if (isDefaultPhone) {
+            "SensaCT is the default Phone app"
         } else {
-            "Default Phone role: not granted"
+            "SensaCT is not the default Phone app"
         }
+        defaultPhoneButton?.visibility = if (isDefaultPhone) View.GONE else View.VISIBLE
 
         remoteStateText?.apply {
             text = when {
@@ -277,20 +314,19 @@ class MainActivity : Activity() {
     private fun isDefaultDialer(): Boolean = AppState.isDefaultDialer()
 
     private fun requestRole() {
+        if (isDefaultDialer()) return
+
         val role = getSystemService(RoleManager::class.java)
         if (role == null || !role.isRoleAvailable(RoleManager.ROLE_DIALER)) {
             message("Phone role is unavailable on this device.")
             return
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("Use SensaCT as the Phone app?")
-            .setMessage("SensaCT needs the default Phone role to show and control incoming and active calls. You can restore the original Phone app later in Default-app settings.")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Continue") { _, _ ->
-                startActivityForResult(role.createRequestRoleIntent(RoleManager.ROLE_DIALER), 101)
-            }
-            .show()
+        try {
+            startActivityForResult(role.createRequestRoleIntent(RoleManager.ROLE_DIALER), 101)
+        } catch (_: ActivityNotFoundException) {
+            message("Open Android's Default apps settings to choose the Phone app.")
+        }
     }
 
     private fun toggleArm() {
@@ -300,7 +336,7 @@ class MainActivity : Activity() {
         }
 
         if (!isDefaultDialer()) {
-            message("Grant the default Phone role first in Setup.")
+            requestRole()
             return
         }
 
@@ -326,11 +362,19 @@ class MainActivity : Activity() {
     }
 
     private fun requestContacts() {
-        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+        if (hasContactsPermission()) {
             message("Contacts permission is already enabled. Saved caller names and photos can be shown.")
         } else {
-            requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), 106)
+            requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), CALLER_NAMES_PERMISSION)
         }
+    }
+
+    private fun hasContactsPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+
+    private fun showContacts() {
+        contactsDialog?.dismiss()
+        contactsDialog = ContactsDialog(this, ::placeCall).also { it.show() }
     }
 
     private fun neededBlePermissions(): Array<String> =
@@ -455,8 +499,29 @@ class MainActivity : Activity() {
             startScan()
         } else if (requestCode == 102) {
             message("Bluetooth scan permission was denied. SensaCT cannot connect until it is allowed.")
-        } else if (requestCode == 106) {
-            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+        } else if (requestCode == 105) {
+            if (checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) {
+                message("Tap Call when you are ready.")
+            } else {
+                message("Allow phone calls to place a call from SensaCT.")
+            }
+        } else if (requestCode == OPEN_CONTACTS_PERMISSION) {
+            if (hasContactsPermission()) {
+                showContacts()
+            } else {
+                AlertDialog.Builder(this)
+                    .setMessage("Allow Contacts access to use your saved phone numbers in SensaCT.")
+                    .setNegativeButton("Close", null)
+                    .setPositiveButton("App settings") { _, _ ->
+                        startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                .setData(Uri.fromParts("package", packageName, null))
+                        )
+                    }
+                    .show()
+            }
+        } else if (requestCode == CALLER_NAMES_PERMISSION) {
+            if (hasContactsPermission()) {
                 message("Contacts enabled. Saved caller names and photos can now appear on the call screen.")
             } else {
                 message("Contacts permission denied. Calls still work; the app will show the number when available.")
@@ -465,6 +530,8 @@ class MainActivity : Activity() {
     }
 
     private fun showDialPad(initial: String) {
+        contactsDialog?.dismiss()
+        dialDialog?.dismiss()
 
         val dialog =
             Dialog(
@@ -579,6 +646,14 @@ class MainActivity : Activity() {
                 )
             }
 
+        dialDialog = dialog
+        dialEntry = entry
+        dialog.setOnDismissListener {
+            if (dialDialog === dialog) {
+                dialDialog = null
+                dialEntry = null
+            }
+        }
 
         // ---------------------------------------------------------
         // LARGE NUMBER KEYS
@@ -721,24 +796,8 @@ class MainActivity : Activity() {
             Ui.teal
         ) {
 
-            val number =
-                entry.text.toString()
-
-            if (
-                number.isBlank()
-            ) {
-
-                message(
-                    "Enter a phone number first."
-                )
-
-            } else {
-
+            if (placeCall(entry.text.toString())) {
                 dialog.dismiss()
-
-                placeCall(
-                    number
-                )
             }
         }
 
@@ -786,37 +845,53 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
-    private fun placeCall(raw: String) {
+    private fun placeCall(raw: String): Boolean {
+        val digits = PhoneNumberUtils.replaceUnicodeDigits(raw)
+        val dialCharacters = "0123456789+*#,;"
+        if (digits.any {
+                it !in dialCharacters && it !in "()-." && !it.isWhitespace() &&
+                    Character.getType(it) != Character.FORMAT.toInt()
+            }
+        ) {
+            message("This number has unsupported characters. Enter the number using the dial pad.")
+            return false
+        }
+        val number = digits.filter { it in dialCharacters }
+        if (number.none { it in "0123456789*#" }) {
+            message("Enter a number first.")
+            return false
+        }
+
         if (!isDefaultDialer()) {
-            message("Grant the default Phone role in Setup before using the dial pad.")
-            return
+            requestRole()
+            return false
         }
 
         if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CALL_PHONE), 105)
-            message("After allowing calls, reopen Dial a number and tap Call. Nothing is dialed automatically.")
-            return
+            return false
         }
 
-        val number = raw.filter { it in "0123456789+*#" }
-        if (number.isEmpty()) {
-            message("Enter a number first.")
-            return
-        }
-
-        try {
+        return try {
             val extras = Bundle().apply {
                 putBoolean(TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE, true)
             }
             getSystemService(TelecomManager::class.java)
                 .placeCall(Uri.fromParts("tel", number, null), extras)
+            true
         } catch (e: RuntimeException) {
             message("Call could not start: ${e.javaClass.simpleName}")
+            false
         }
     }
 
     private fun message(text: String) {
         Toast.makeText(this, text, Toast.LENGTH_LONG).show()
         AppState.log(text)
+    }
+
+    private companion object {
+        const val CALLER_NAMES_PERMISSION = 106
+        const val OPEN_CONTACTS_PERMISSION = 107
     }
 }
